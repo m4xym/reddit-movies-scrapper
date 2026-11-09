@@ -19,11 +19,12 @@ logger = logging.getLogger(__name__)
 @dataclass
 class Config:
     INPUT_FILE: Path = Path("reddit_post.json")
-    TITLES_FILE: Path = Path("extracted_titles.json")  # The intermediate cache file
+    TITLES_FILE: Path = Path("extracted_titles.json")
     OUTPUT_FILE: Path = Path("verified_movies.html")
     OLLAMA_URL: str = "http://localhost:11434/api/chat"
-    MODEL_NAME: str = "llama3.1"
-    MAX_CONCURRENT_OLLAMA: int = 4
+    MODEL_NAME: str = "llama3.2:3b"
+    MAX_CONCURRENT_OLLAMA: int = 2  # Reduced to 2 to prevent RTX 2050 VRAM swapping
+    MAX_RETRIES: int = 3  # Added retry limit
     HEADLESS_BROWSER: bool = False
     IMDB_TIMEOUT_MS: int = 15000
     USER_AGENT: str = (
@@ -42,7 +43,9 @@ class RedditParser:
             with file_path.open("r", encoding="utf-8") as f:
                 return json.load(f)
         except FileNotFoundError:
-            logger.error(f"Error: Could not find '{file_path}'. Make sure the file exists.")
+            logger.error(
+                f"Error: Could not find '{file_path}'. Make sure the file exists."
+            )
             sys.exit(1)
         except json.JSONDecodeError as e:
             logger.error(f"Error parsing JSON from '{file_path}': {e}")
@@ -79,38 +82,78 @@ class MovieExtractor:
     def __init__(self, config: Config):
         self.config = config
         self.semaphore = asyncio.Semaphore(config.MAX_CONCURRENT_OLLAMA)
+
+        # Simplified prompt since the API handles formatting
         self.prompt_template = (
-            "You are a movie expert. Analyze the following Reddit comment and extract all movie titles mentioned.\n"
-            "Ignore general conversation. If no movies are mentioned, return an empty list.\n\n"
-            "Return ONLY a valid JSON object following this exact schema:\n"
-            '{{\n  "movies": ["Movie Title 1", "Movie Title 2"]\n}}\n\n'
-            "Comment to analyze:\n{comment}"
+            "Extract all movie titles mentioned in the following Reddit comment. "
+            "Ignore general conversation, TV shows, actors, and books. "
+            "Correct capitalization and expand acronyms. "
+            "Comment:\n{comment}"
         )
+
+        # Formal JSON Schema for Ollama's structured output
+        self.json_schema = {
+            "type": "object",
+            "properties": {"movies": {"type": "array", "items": {"type": "string"}}},
+            "required": ["movies"],
+        }
 
     async def extract(self, session: aiohttp.ClientSession, comment: str) -> list[str]:
         payload = {
             "model": self.config.MODEL_NAME,
-            "messages": [{"role": "user", "content": self.prompt_template.format(comment=comment)}],
-            "format": "json",
-            "stream": False
+            "messages": [
+                {
+                    "role": "user",
+                    "content": self.prompt_template.format(comment=comment),
+                }
+            ],
+            "format": self.json_schema,  # Force strict JSON compliance at the API level
+            "stream": False,
+            "options": {
+                "temperature": 0.0  # Zero temperature prevents creative hallucinations
+            },
         }
 
         async with self.semaphore:
-            try:
-                async with session.post(self.config.OLLAMA_URL, json=payload, timeout=120) as response:
-                    response.raise_for_status()
-                    data = await response.json()
-                    result_text = data.get("message", {}).get("content", "{}")
-                    return json.loads(result_text).get("movies", [])
-            except asyncio.TimeoutError:
-                logger.warning("  -> Ollama extraction timed out.")
-            except Exception as e:
-                logger.warning(f"  -> Ollama failed to parse comment: {e}")
+            for attempt in range(self.config.MAX_RETRIES):
+                try:
+                    async with session.post(
+                        self.config.OLLAMA_URL, json=payload, timeout=120
+                    ) as response:
+                        response.raise_for_status()
+                        data = await response.json()
 
+                        # Ollama guarantees this structure because of our schema
+                        result_text = data.get("message", {}).get(
+                            "content", '{"movies": []}'
+                        )
+                        parsed_data = json.loads(result_text)
+
+                        return parsed_data.get("movies", [])
+
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        f"  -> Ollama timeout (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                    )
+                except json.JSONDecodeError:
+                    logger.warning(
+                        f"  -> Ollama returned invalid JSON (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"  -> Ollama API error: {e} (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                    )
+
+                # Exponential backoff before retrying
+                await asyncio.sleep(2**attempt)
+
+            logger.error("  -> Extraction failed after all retries. Skipping comment.")
             return []
 
     async def process_all(self, comments: list[str]) -> list[str]:
-        logger.info(f"Extracting titles with Ollama (Processing up to {self.config.MAX_CONCURRENT_OLLAMA} concurrently)...")
+        logger.info(
+            f"Extracting titles with Ollama (Concurrency: {self.config.MAX_CONCURRENT_OLLAMA})..."
+        )
         unique_titles = set()
 
         async with aiohttp.ClientSession() as session:
@@ -136,7 +179,9 @@ class TitlesCache:
                 data = json.load(f)
                 return data if isinstance(data, list) else []
         except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Failed to read cache file '{file_path}': {e}. Will re-extract.")
+            logger.warning(
+                f"Failed to read cache file '{file_path}': {e}. Will re-extract."
+            )
             return []
 
     @staticmethod
@@ -155,7 +200,9 @@ class IMDbScraper:
     def __init__(self, config: Config):
         self.config = config
 
-    async def scrape_single(self, context: BrowserContext, title: str) -> dict[str, str]:
+    async def scrape_single(
+        self, context: BrowserContext, title: str
+    ) -> dict[str, str]:
         encoded_title = urllib.parse.quote_plus(title)
         search_url = f"https://www.imdb.com/find/?q={encoded_title}"
 
@@ -168,18 +215,25 @@ class IMDbScraper:
 
             captcha_locator = page.locator("text=Let's confirm you are human")
             if await captcha_locator.is_visible():
-                logger.warning(f"  -> WAF BLOCKED '{title}'. Please solve the CAPTCHA in the browser window!")
+                logger.warning(
+                    f"  -> WAF BLOCKED '{title}'. Please solve the CAPTCHA in the browser window!"
+                )
                 link_locator = page.locator("a[href^='/title/tt']").first
                 await link_locator.wait_for(state="visible", timeout=120000)
                 logger.info("  -> CAPTCHA solved! Resuming automation...")
             else:
                 link_locator = page.locator("a[href^='/title/tt']").first
-                await link_locator.wait_for(state="visible", timeout=self.config.IMDB_TIMEOUT_MS)
+                await link_locator.wait_for(
+                    state="visible", timeout=self.config.IMDB_TIMEOUT_MS
+                )
 
             href = await link_locator.get_attribute("href")
             if href:
-                clean_id = href.split('/')[2]
-                return {"title": title, "imdb_url": f"https://www.imdb.com/title/{clean_id}/"}
+                clean_id = href.split("/")[2]
+                return {
+                    "title": title,
+                    "imdb_url": f"https://www.imdb.com/title/{clean_id}/",
+                }
 
             return {"title": title, "imdb_url": "No link found in results"}
 
@@ -190,13 +244,17 @@ class IMDbScraper:
             await page.close()
 
     async def process_all(self, titles: list[str]) -> list[dict[str, str]]:
-        logger.info(f"\nFound {len(titles)} unique titles. Scraping IMDb sequentially...")
+        logger.info(
+            f"\nFound {len(titles)} unique titles. Scraping IMDb sequentially..."
+        )
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=self.config.HEADLESS_BROWSER)
             context = await browser.new_context(user_agent=self.config.USER_AGENT)
 
-            await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
 
             results = []
             for title in titles:
@@ -215,7 +273,9 @@ class HTMLReport:
         with output_path.open("w", encoding="utf-8") as f:
             f.write("<!DOCTYPE html>\n<html lang='en'>\n<head>\n")
             f.write("<meta charset='UTF-8'>\n<title>Extracted Movies</title>\n")
-            f.write("<style>body { font-family: sans-serif; padding: 20px; line-height: 1.6; }</style>\n")
+            f.write(
+                "<style>body { font-family: sans-serif; padding: 20px; line-height: 1.6; }</style>\n"
+            )
             f.write("</head>\n<body>\n<h2>Extracted Movie Suggestions</h2>\n<ul>\n")
 
             for movie in results:
@@ -225,7 +285,7 @@ class HTMLReport:
                 if url.startswith("http"):
                     f.write(f'  <li><a href="{url}" target="_blank">{title}</a></li>\n')
                 else:
-                    f.write(f'  <li>{title} - <em>{url}</em></li>\n')
+                    f.write(f"  <li>{title} - <em>{url}</em></li>\n")
 
             f.write("</ul>\n</body>\n</html>\n")
 
@@ -240,9 +300,13 @@ async def main():
     movie_titles = TitlesCache.load(config.TITLES_FILE)
 
     if movie_titles:
-        logger.info(f"Loaded {len(movie_titles)} titles from '{config.TITLES_FILE}'. Skipping Reddit/Ollama extraction.")
+        logger.info(
+            f"Loaded {len(movie_titles)} titles from '{config.TITLES_FILE}'. Skipping Reddit/Ollama extraction."
+        )
     else:
-        logger.info(f"Cache file '{config.TITLES_FILE}' is missing or empty. Proceeding with Reddit extraction...")
+        logger.info(
+            f"Cache file '{config.TITLES_FILE}' is missing or empty. Proceeding with Reddit extraction..."
+        )
 
         # 1a. Load & Parse Reddit JSON
         logger.info(f"Loading raw JSON from '{config.INPUT_FILE}'...")

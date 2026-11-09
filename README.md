@@ -1,11 +1,18 @@
-1. pull requirements
+1. .venv setup:
+
+```bash
+python -m venv .venv
+
+source .venv/bin/activate
+```
+
+2. pull requirements
 
 ```bash
 pip install -r requirements.txt
 ```
 
-
-2. create reddit_post.json and paste post data:
+3. create reddit_post.json and paste post data:
 
 ```bash
 touch reddit_post.json

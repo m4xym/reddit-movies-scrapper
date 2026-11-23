@@ -6,6 +6,7 @@ import sys
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 
 import aiohttp
 from playwright.async_api import BrowserContext, async_playwright
@@ -98,7 +99,13 @@ class MovieExtractor:
             "required": ["movies"],
         }
 
-    async def extract(self, session: aiohttp.ClientSession, comment: str) -> list[str]:
+    async def extract(
+        self,
+        session: aiohttp.ClientSession,
+        comment: str,
+        *,
+        label: str = "comment",
+    ) -> list[str]:
         payload = {
             "model": self.config.MODEL_NAME,
             "messages": [
@@ -116,6 +123,9 @@ class MovieExtractor:
 
         async with self.semaphore:
             for attempt in range(self.config.MAX_RETRIES):
+                attempt_label = f"{label}, attempt {attempt + 1}/{self.config.MAX_RETRIES}"
+                started_at = perf_counter()
+                logger.info("Ollama [%s] Sending request", attempt_label)
                 try:
                     async with session.post(
                         self.config.OLLAMA_URL, json=payload, timeout=120
@@ -129,40 +139,71 @@ class MovieExtractor:
                         )
                         parsed_data = json.loads(result_text)
 
-                        return parsed_data.get("movies", [])
+                        titles = parsed_data.get("movies", [])
+                        logger.info(
+                            "Ollama [%s] HTTP %d in %.2fs, extracted %d titles",
+                            attempt_label,
+                            response.status,
+                            perf_counter() - started_at,
+                            len(titles),
+                        )
+                        return titles
 
                 except asyncio.TimeoutError:
                     logger.warning(
-                        f"  -> Ollama timeout (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                        "Ollama [%s] Timed out after %.2fs",
+                        attempt_label,
+                        perf_counter() - started_at,
                     )
                 except json.JSONDecodeError:
                     logger.warning(
-                        f"  -> Ollama returned invalid JSON (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                        "Ollama [%s] Returned invalid JSON after %.2fs",
+                        attempt_label,
+                        perf_counter() - started_at,
                     )
                 except Exception as e:
                     logger.warning(
-                        f"  -> Ollama API error: {e} (Attempt {attempt + 1}/{self.config.MAX_RETRIES})"
+                        "Ollama [%s] Failed after %.2fs (%s): %s",
+                        attempt_label,
+                        perf_counter() - started_at,
+                        type(e).__name__,
+                        e,
                     )
 
-                # Exponential backoff before retrying
-                await asyncio.sleep(2**attempt)
+                if attempt + 1 < self.config.MAX_RETRIES:
+                    delay = 2**attempt
+                    logger.info("Ollama [%s] Retrying in %ds", attempt_label, delay)
+                    await asyncio.sleep(delay)
 
-            logger.error("  -> Extraction failed after all retries. Skipping comment.")
+            logger.error("Ollama [%s] Attempts exhausted. Skipping comment.", label)
             return []
 
     async def process_all(self, comments: list[str]) -> list[str]:
         logger.info(
-            f"Extracting titles with Ollama (Concurrency: {self.config.MAX_CONCURRENT_OLLAMA})..."
+            "Ollama extraction started for %d comments (model=%s, endpoint=%s, concurrency=%d)",
+            len(comments),
+            self.config.MODEL_NAME,
+            self.config.OLLAMA_URL,
+            self.config.MAX_CONCURRENT_OLLAMA,
         )
+        started_at = perf_counter()
         unique_titles = set()
 
         async with aiohttp.ClientSession() as session:
-            tasks = [self.extract(session, comment) for comment in comments]
+            tasks = [
+                self.extract(session, comment, label=f"comment {index}/{len(comments)}")
+                for index, comment in enumerate(comments, start=1)
+            ]
             results = await asyncio.gather(*tasks)
 
             for titles in results:
                 unique_titles.update(titles)
 
+        logger.info(
+            "Ollama extraction finished in %.2fs with %d unique titles",
+            perf_counter() - started_at,
+            len(unique_titles),
+        )
         return list(unique_titles)
 
 

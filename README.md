@@ -23,6 +23,7 @@ touch reddit_post.json
 ## Usage
 
 ```bash
-python extract_movies.py --comments-only   # Export comments and stop
-python extract_movies.py --from-comments   # Use the saved JSON and bypass cached titles
+python extract_comments.py
+python extract_titles.py
+python scrape_titles.py
 ```

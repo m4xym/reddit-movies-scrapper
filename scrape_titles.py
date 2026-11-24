@@ -53,10 +53,7 @@ class IMDbScraper:
     async def scrape_one(
         self, context: BrowserContext, title: str, index: int, total: int
     ) -> dict[str, str]:
-        search_url = (
-            "https://www.imdb.com/find/?q="
-            + urllib.parse.quote_plus(title)
-        )
+        search_url = "https://www.imdb.com/find/?q=" + urllib.parse.quote_plus(title)
         await asyncio.sleep(random.uniform(2.0, 5.0))
         logger.info("IMDb [%d/%d] Searching for %s", index, total, title)
 
@@ -111,8 +108,8 @@ class IMDbScraper:
 def write_report(results: list[dict[str, str]], path: Path) -> None:
     with path.open("w", encoding="utf-8") as file:
         file.write(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n"
-            "<meta charset=\"utf-8\">\n<title>Movie search results</title>\n"
+            '<!doctype html>\n<html lang="en">\n<head>\n'
+            '<meta charset="utf-8">\n<title>Movie search results</title>\n'
             "<style>body{font-family:sans-serif;padding:20px;line-height:1.6}</style>\n"
             "</head>\n<body>\n<h1>Movie search results</h1>\n<ul>\n"
         )

@@ -92,13 +92,17 @@ class MovieExtractor:
                     ) as response:
                         response.raise_for_status()
                         data = await response.json()
-                        content = data.get("message", {}).get("content", '{"movies":[]}')
+                        content = data.get("message", {}).get(
+                            "content", '{"movies":[]}'
+                        )
                         parsed = json.loads(content)
                         titles = parsed.get("movies", [])
                         if not isinstance(titles, list) or any(
                             not isinstance(title, str) for title in titles
                         ):
-                            raise ValueError("Ollama response has an invalid movies field")
+                            raise ValueError(
+                                "Ollama response has an invalid movies field"
+                            )
                         logger.info(
                             "Ollama [%s] HTTP %d in %.2fs, extracted %d titles",
                             label,
@@ -108,7 +112,7 @@ class MovieExtractor:
                         )
                         return titles
                 except (
-                    asyncio.TimeoutError,
+                    TimeoutError,
                     aiohttp.ClientError,
                     json.JSONDecodeError,
                     ValueError,
@@ -180,7 +184,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Extract movie titles from comments using Ollama."
     )
-    parser.add_argument("--comments", type=Path, default=Path("extracted_comments.json"))
+    parser.add_argument(
+        "--comments", type=Path, default=Path("extracted_comments.json")
+    )
     parser.add_argument("--output", type=Path, default=Path("extracted_titles.json"))
     parser.add_argument("--endpoint", default="http://localhost:11434/api/chat")
     parser.add_argument("--model", default="llama3.2:3b")

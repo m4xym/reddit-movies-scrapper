@@ -1,40 +1,70 @@
 # Reddit Movie Title Extractor
 
-Extracts movie titles from Reddit comments with Ollama, then searches IMDb and writes an HTML report.
+Extracts movie titles from Reddit comments using Ollama, searches IMDb and generates an HTML report.
+
+## Requirements
+
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/)
+- [Ollama](https://ollama.com/)
 
 ## Setup
 
+Install dependencies and the Chromium browser:
+
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python -m playwright install chromium
+uv sync
+uv run playwright install chromium
 ```
 
-Save the Reddit post JSON, including its comments, as `reddit_post.json` beside the scripts. Make sure Ollama is running and the model is available:
+Download the default Ollama model:
 
 ```bash
 ollama pull llama3.2:3b
 ```
 
-## Run
+Ensure Ollama is running and save the Reddit thread JSON as `reddit_post.json` in the project root.
+
+## Usage
 
 ```bash
-python extract_comments.py
-python extract_titles.py
-python scrape_titles.py
+uv run extract_comments.py
+uv run extract_titles.py
+uv run scrape_titles.py
 ```
 
-The scripts create `extracted_comments.json`, `extracted_titles.json`, and `verified_movies.html`, respectively.
+### Pipeline
 
-## Options
+| Script | Input | Output |
+|---|---|---|
+| `extract_comments.py` | `reddit_post.json` | `extracted_comments.json` |
+| `extract_titles.py` | `extracted_comments.json` | `extracted_titles.json` |
+| `scrape_titles.py` | `extracted_titles.json` | `verified_movies.html` |
 
-`extract_comments.py` accepts `--input` and `--output`. 
+### Examples
 
+Use a different Ollama model:
 
-`extract_titles.py` accepts `--comments`, `--output`, `--endpoint`, `--model`, `--concurrency`, and `--retries`.  Its default model is `llama3.2:3b`. 
+```bash
+uv run extract_titles.py --model qwen2.5:7b
+```
 
+Adjust extraction concurrency:
 
-`scrape_titles.py` accepts `--input`, `--output`, `--headless`, and `--timeout-ms`.
+```bash
+uv run extract_titles.py --concurrency 4 --retries 3
+```
 
-Each script provides a full option list with `--help`.
+Run Chromium in headless mode:
+
+```bash
+uv run scrape_titles.py --headless
+```
+
+Display available arguments:
+
+```bash
+uv run extract_comments.py --help
+uv run extract_titles.py --help
+uv run scrape_titles.py --help
+```
